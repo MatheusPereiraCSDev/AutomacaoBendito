@@ -1,3 +1,4 @@
+
 from datetime import datetime
 
 from pydantic import BaseModel, Field
@@ -19,6 +20,11 @@ class AnuncioPedido(BaseModel):
     texto_carro: str
 
 
+class AnuncioGerar(BaseModel):
+    informacoes: str = Field(min_length=10)
+    margem: float = Field(ge=0)
+
+
 class CarroResposta(BaseModel):
     id: int
     modelo: str
@@ -30,5 +36,6 @@ class CarroResposta(BaseModel):
     texto_anuncio: str | None
     criado_em: datetime
     expira_em: datetime
+    caminho_imagem: str | None
 
     model_config = {"from_attributes": True}
