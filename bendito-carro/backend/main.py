@@ -1,6 +1,6 @@
-
 from contextlib import asynccontextmanager
-import re
+from datetime import timezone
+import logging
 
 from apscheduler.schedulers.background import BackgroundScheduler
 from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
@@ -29,53 +29,37 @@ from schemas import (
 )
 
 
-# Cria as tabelas do banco de dados
+logger = logging.getLogger(__name__)
+
+
 Base.metadata.create_all(bind=engine)
 
 
-# Extrai um campo do texto recebido
-def extrair_campo(texto: str, campo: str) -> str:
-    padrao = rf"(?im)^\s*{campo}\s*:\s*(.+?)\s*$"
-    resultado = re.search(padrao, texto)
+def expirado(carro: Carro) -> bool:
+    expira = carro.expira_em
+    if expira.tzinfo is None:  # SQLite devolve datas sem fuso
+        expira = expira.replace(tzinfo=timezone.utc)
+    return expira <= agora()
 
-    if not resultado:
+
+def buscar_carro(db: Session, carro_id: int) -> Carro:
+    carro = db.get(Carro, carro_id)
+
+    if carro is None or expirado(carro):
         raise HTTPException(
-            status_code=422,
-            detail=f"Campo obrigatório não encontrado: {campo}",
+            status_code=404,
+            detail="Carro não encontrado.",
         )
 
-    return resultado.group(1).strip()
+    return carro
 
 
-# Extrai e converte o preço de custo
-def extrair_preco(texto: str) -> float:
-    valor = extrair_campo(texto, r"preço\s+de\s+custo")
-
-    valor = re.sub(r"(?i)R\$\s*", "", valor)
-    valor = valor.replace(".", "").replace(",", ".")
-    valor = re.sub(r"\s", "", valor)
-
-    try:
-        preco = float(valor)
-    except ValueError:
-        raise HTTPException(
-            status_code=422,
-            detail="Preço de custo inválido.",
-        )
-
-    if preco <= 0:
-        raise HTTPException(
-            status_code=422,
-            detail="O preço de custo deve ser maior que zero.",
-        )
-
-    return preco
-
-
-# Limpeza automática dos carros expirados
 @asynccontextmanager
 async def lifespan(app: FastAPI):
-    limpar_expirados()
+    try:
+        limpar_expirados()
+    except Exception:
+        logger.exception("Falha na limpeza inicial dos carros expirados")
 
     agendador = BackgroundScheduler()
     agendador.add_job(limpar_expirados, "interval", hours=6)
@@ -86,7 +70,6 @@ async def lifespan(app: FastAPI):
     agendador.shutdown()
 
 
-# Configuração da aplicação
 app = FastAPI(
     title="Bendito Carro",
     lifespan=lifespan,
@@ -109,13 +92,11 @@ app.add_middleware(
 )
 
 
-# Rota inicial
 @app.get("/")
 def raiz():
     return {"status": "ok"}
 
 
-# Cadastrar um carro
 @app.post("/carros", response_model=CarroResposta)
 def cadastrar_carro(
     dados: CarroCriar,
@@ -137,7 +118,6 @@ def cadastrar_carro(
     return carro
 
 
-# Listar histórico de carros
 @app.get("/carros", response_model=list[CarroResposta])
 def listar_carros(db: Session = Depends(get_db)):
     consulta = (
@@ -149,7 +129,6 @@ def listar_carros(db: Session = Depends(get_db)):
     return db.scalars(consulta).all()
 
 
-# Gerar anúncio e cadastrar o veículo
 @app.post("/anuncios/gerar")
 def gerar_anuncio_novo(
     dados: AnuncioGerar,
@@ -157,52 +136,36 @@ def gerar_anuncio_novo(
 ):
     texto = dados.informacoes
 
-    # Extrai os dados do veículo
-    modelo = extrair_campo(texto, "modelo")
-    fornecedor = extrair_campo(texto, "fornecedor")
-
-    # Aceita ano no formato 2010 ou 2010/2011
-    ano_texto = extrair_campo(texto, "ano")
-    resultado_ano = re.match(r"^\s*(\d{4})", ano_texto)
-
-    if not resultado_ano:
-        raise HTTPException(
-            status_code=422,
-            detail="Ano do veículo inválido.",
-        )
-
-    ano = int(resultado_ano.group(1))
-
-    if ano < 1886 or ano > agora().year + 1:
-        raise HTTPException(
-            status_code=422,
-            detail="Ano do veículo fora do intervalo permitido.",
-        )
-
-    preco_custo = extrair_preco(texto)
-
-    # Calcula o preço final
-    preco_final = preco_custo + dados.margem
-
-    # Gera o anúncio com a IA
     try:
-        anuncio = gerar_anuncio(texto, preco_final)
+        resultado = gerar_anuncio(texto, dados.margem)
+
+    except ValueError as erro:
+        # Dados que faltam no texto (modelo, ano, preço...)
+        raise HTTPException(status_code=422, detail=str(erro))
 
     except Exception:
+        logger.exception("Falha ao gerar anúncio com a IA")
+
         raise HTTPException(
             status_code=502,
             detail="Não foi possível gerar o anúncio agora. Tente novamente.",
         )
 
-    # Salva o veículo no PostgreSQL
+    if resultado.ano < 1886 or resultado.ano > agora().year + 1:
+        raise HTTPException(
+            status_code=422,
+            detail="Ano do veículo fora do intervalo permitido.",
+        )
+
     carro = Carro(
-        modelo=modelo,
-        ano=ano,
-        fornecedor=fornecedor,
-        preco_custo=preco_custo,
-        margem=dados.margem,
-        preco_final=preco_final,
-        texto_anuncio=anuncio,
+        modelo=resultado.modelo,
+        ano=resultado.ano,
+        fornecedor=resultado.fornecedor or "Não informado",
+        preco_custo=resultado.preco_custo,
+        margem=resultado.margem,
+        preco_final=resultado.preco_final,
+        texto_original=texto,
+        texto_anuncio=resultado.texto,
     )
 
     try:
@@ -212,6 +175,7 @@ def gerar_anuncio_novo(
 
     except Exception:
         db.rollback()
+        logger.exception("Falha ao salvar o veículo no banco")
 
         raise HTTPException(
             status_code=500,
@@ -219,12 +183,12 @@ def gerar_anuncio_novo(
         )
 
     return {
+        "id": carro.id,
         "anuncio": carro.texto_anuncio,
-        "preco_final": carro.preco_final,
+        "preco_final": float(carro.preco_final),
     }
 
 
-# Alterar a margem de um carro
 @app.patch(
     "/carros/{carro_id}/margem",
     response_model=CarroResposta,
@@ -234,13 +198,7 @@ def alterar_margem(
     dados: MargemAtualizar,
     db: Session = Depends(get_db),
 ):
-    carro = db.get(Carro, carro_id)
-
-    if carro is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Carro não encontrado.",
-        )
+    carro = buscar_carro(db, carro_id)
 
     carro.margem = dados.margem
     carro.preco_final = carro.preco_custo + dados.margem
@@ -251,7 +209,6 @@ def alterar_margem(
     return carro
 
 
-# Gerar novamente o anúncio de um carro existente
 @app.post(
     "/carros/{carro_id}/anuncio",
     response_model=CarroResposta,
@@ -261,25 +218,30 @@ def gerar_anuncio_do_carro(
     dados: AnuncioPedido,
     db: Session = Depends(get_db),
 ):
-    carro = db.get(Carro, carro_id)
+    carro = buscar_carro(db, carro_id)
 
-    if carro is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Carro não encontrado.",
-        )
+    texto = carro.texto_original or dados.texto_carro
 
     try:
-        carro.texto_anuncio = gerar_anuncio(
-            dados.texto_carro,
-            carro.preco_final,
+        # Usa o custo e a margem já salvos, para respeitar ajustes manuais
+        resultado = gerar_anuncio(
+            texto,
+            margem=carro.margem,
+            preco_custo=carro.preco_custo,
         )
 
+    except ValueError as erro:
+        raise HTTPException(status_code=422, detail=str(erro))
+
     except Exception:
+        logger.exception("Falha ao gerar o anúncio do carro %s", carro_id)
+
         raise HTTPException(
             status_code=502,
             detail="Não foi possível gerar o anúncio agora. Tente de novo.",
         )
+
+    carro.texto_anuncio = resultado.texto
 
     db.commit()
     db.refresh(carro)
@@ -287,23 +249,16 @@ def gerar_anuncio_do_carro(
     return carro
 
 
-# Enviar imagem de um carro
 @app.post(
     "/carros/{carro_id}/imagem",
     response_model=CarroResposta,
 )
-async def enviar_imagem(
+def enviar_imagem(
     carro_id: int,
     arquivo: UploadFile = File(...),
     db: Session = Depends(get_db),
 ):
-    carro = db.get(Carro, carro_id)
-
-    if carro is None:
-        raise HTTPException(
-            status_code=404,
-            detail="Carro não encontrado.",
-        )
+    carro = buscar_carro(db, carro_id)
 
     if arquivo.content_type not in TIPOS_PERMITIDOS:
         raise HTTPException(
@@ -311,7 +266,7 @@ async def enviar_imagem(
             detail="Envie uma imagem JPG, PNG ou WEBP.",
         )
 
-    conteudo = await arquivo.read()
+    conteudo = arquivo.file.read(TAMANHO_MAXIMO + 1)
 
     if len(conteudo) > TAMANHO_MAXIMO:
         raise HTTPException(
@@ -319,7 +274,7 @@ async def enviar_imagem(
             detail="A imagem passa de 5 MB.",
         )
 
-    apagar_imagem(carro.caminho_imagem)
+    caminho_antigo = carro.caminho_imagem
 
     carro.caminho_imagem = salvar_imagem(
         carro.id,
@@ -329,5 +284,7 @@ async def enviar_imagem(
 
     db.commit()
     db.refresh(carro)
+
+    apagar_imagem(caminho_antigo)
 
     return carro
