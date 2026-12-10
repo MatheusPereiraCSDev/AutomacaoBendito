@@ -9,7 +9,7 @@ from pydantic import BaseModel, Field
 
 load_dotenv()
 
-MODELO = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")  # confirme o nome do modelo
+MODELO = os.getenv("GEMINI_MODEL", "gemini-3.5-flash-lite")  
 API_KEY = os.getenv("GEMINI_API_KEY")
 
 if not API_KEY:
