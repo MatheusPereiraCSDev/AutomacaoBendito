@@ -37,6 +37,12 @@ class AnuncioPedido(BaseModel):
     texto_carro: TextoLongo
 
 
+class AnuncioTexto(BaseModel):
+    texto: Annotated[
+        str, StringConstraints(strip_whitespace=True, min_length=10, max_length=5000)
+    ]
+
+
 class AnuncioGerar(BaseModel):
     informacoes: TextoLongo
     margem: Decimal = Field(default=Decimal("1500"), ge=0, max_digits=12, decimal_places=2)

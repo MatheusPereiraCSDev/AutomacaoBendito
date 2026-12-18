@@ -20,18 +20,33 @@ export type AnuncioGerado = {
   preco_final: number;
 };
 
+// Cabeçalho com o token salvo no login
+function autorizacao(): Record<string, string> {
+  return { Authorization: `Bearer ${localStorage.getItem("token") ?? ""}` };
+}
+
+// Token inválido ou vencido: apaga e volta para o login
+function conferirLogin(resposta: Response) {
+  if (resposta.status === 401) {
+    localStorage.removeItem("token");
+    location.replace("/login.html");
+  }
+}
+
 // Faz a requisição e transforma erros do back-end em mensagens legíveis
 async function pedir<T>(caminho: string, opcoes?: RequestInit): Promise<T> {
   let resposta: Response;
 
   try {
     resposta = await fetch(`${API_URL}${caminho}`, {
-      headers: { "Content-Type": "application/json" },
       ...opcoes,
+      headers: { "Content-Type": "application/json", ...autorizacao() },
     });
   } catch {
     throw new Error("Não foi possível conectar ao servidor. Ele está ligado?");
   }
+
+  conferirLogin(resposta);
 
   if (!resposta.ok) {
     let mensagem = "Algo deu errado. Tente novamente.";
@@ -76,8 +91,11 @@ export async function enviarImagem(id: number, arquivo: File): Promise<void> {
   // Não defina Content-Type: o navegador coloca sozinho
   const resposta = await fetch(`${API_URL}/carros/${id}/imagem`, {
     method: "POST",
+    headers: autorizacao(),
     body: formulario,
   });
+
+  conferirLogin(resposta);
 
   if (!resposta.ok) {
     const dados = await resposta.json().catch(() => ({}));

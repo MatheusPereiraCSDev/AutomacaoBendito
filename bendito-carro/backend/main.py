@@ -3,7 +3,7 @@ from datetime import timezone
 import logging
 
 from apscheduler.schedulers.background import BackgroundScheduler
-from fastapi import Depends, FastAPI, File, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, FastAPI, File, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from sqlalchemy import select
@@ -16,6 +16,7 @@ from armazenamento import (
     apagar_imagem,
     salvar_imagem,
 )
+from auth import router as auth_router, usuario_atual
 from database import Base, engine, get_db
 from ia import gerar_anuncio
 from limpeza import limpar_expirados
@@ -23,6 +24,7 @@ from models import Carro, agora
 from schemas import (
     AnuncioGerar,
     AnuncioPedido,
+    AnuncioTexto,
     CarroCriar,
     CarroResposta,
     MargemAtualizar,
@@ -30,6 +32,10 @@ from schemas import (
 
 
 logger = logging.getLogger(__name__)
+
+
+class AnuncioGerarComFornecedor(AnuncioGerar):
+    fornecedor: str = ""
 
 
 Base.metadata.create_all(bind=engine)
@@ -46,10 +52,7 @@ def buscar_carro(db: Session, carro_id: int) -> Carro:
     carro = db.get(Carro, carro_id)
 
     if carro is None or expirado(carro):
-        raise HTTPException(
-            status_code=404,
-            detail="Carro não encontrado.",
-        )
+        raise HTTPException(status_code=404, detail="Carro não encontrado.")
 
     return carro
 
@@ -70,16 +73,9 @@ async def lifespan(app: FastAPI):
     agendador.shutdown()
 
 
-app = FastAPI(
-    title="Bendito Carro",
-    lifespan=lifespan,
-)
+app = FastAPI(title="Bendito Carro", lifespan=lifespan)
 
-app.mount(
-    "/imagens",
-    StaticFiles(directory=IMAGENS_DIR),
-    name="imagens",
-)
+app.mount("/imagens", StaticFiles(directory=IMAGENS_DIR), name="imagens")
 
 app.add_middleware(
     CORSMiddleware,
@@ -91,17 +87,17 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+# Todas as rotas deste grupo exigem login
+protegido = APIRouter(dependencies=[Depends(usuario_atual)])
+
 
 @app.get("/")
 def raiz():
     return {"status": "ok"}
 
 
-@app.post("/carros", response_model=CarroResposta)
-def cadastrar_carro(
-    dados: CarroCriar,
-    db: Session = Depends(get_db),
-):
+@protegido.post("/carros", response_model=CarroResposta)
+def cadastrar_carro(dados: CarroCriar, db: Session = Depends(get_db)):
     carro = Carro(
         modelo=dados.modelo,
         ano=dados.ano,
@@ -118,7 +114,7 @@ def cadastrar_carro(
     return carro
 
 
-@app.get("/carros", response_model=list[CarroResposta])
+@protegido.get("/carros", response_model=list[CarroResposta])
 def listar_carros(db: Session = Depends(get_db)):
     consulta = (
         select(Carro)
@@ -129,11 +125,8 @@ def listar_carros(db: Session = Depends(get_db)):
     return db.scalars(consulta).all()
 
 
-@app.post("/anuncios/gerar")
-def gerar_anuncio_novo(
-    dados: AnuncioGerar,
-    db: Session = Depends(get_db),
-):
+@protegido.post("/anuncios/gerar")
+def gerar_anuncio_novo(dados: AnuncioGerarComFornecedor, db: Session = Depends(get_db)):
     texto = dados.informacoes
 
     try:
@@ -160,7 +153,7 @@ def gerar_anuncio_novo(
     carro = Carro(
         modelo=resultado.modelo,
         ano=resultado.ano,
-        fornecedor=resultado.fornecedor or "Não informado",
+        fornecedor=dados.fornecedor.strip() or resultado.fornecedor or "Não informado",
         preco_custo=resultado.preco_custo,
         margem=resultado.margem,
         preco_final=resultado.preco_final,
@@ -189,10 +182,7 @@ def gerar_anuncio_novo(
     }
 
 
-@app.patch(
-    "/carros/{carro_id}/margem",
-    response_model=CarroResposta,
-)
+@protegido.patch("/carros/{carro_id}/margem", response_model=CarroResposta)
 def alterar_margem(
     carro_id: int,
     dados: MargemAtualizar,
@@ -209,10 +199,7 @@ def alterar_margem(
     return carro
 
 
-@app.post(
-    "/carros/{carro_id}/anuncio",
-    response_model=CarroResposta,
-)
+@protegido.post("/carros/{carro_id}/anuncio", response_model=CarroResposta)
 def gerar_anuncio_do_carro(
     carro_id: int,
     dados: AnuncioPedido,
@@ -249,10 +236,24 @@ def gerar_anuncio_do_carro(
     return carro
 
 
-@app.post(
-    "/carros/{carro_id}/imagem",
-    response_model=CarroResposta,
-)
+@protegido.patch("/carros/{carro_id}/anuncio", response_model=CarroResposta)
+def subir_anuncio(
+    carro_id: int,
+    dados: AnuncioTexto,
+    db: Session = Depends(get_db),
+):
+    """Guarda no histórico o texto final do anúncio (já com as edições)."""
+    carro = buscar_carro(db, carro_id)
+
+    carro.texto_anuncio = dados.texto
+
+    db.commit()
+    db.refresh(carro)
+
+    return carro
+
+
+@protegido.post("/carros/{carro_id}/imagem", response_model=CarroResposta)
 def enviar_imagem(
     carro_id: int,
     arquivo: UploadFile = File(...),
@@ -269,18 +270,11 @@ def enviar_imagem(
     conteudo = arquivo.file.read(TAMANHO_MAXIMO + 1)
 
     if len(conteudo) > TAMANHO_MAXIMO:
-        raise HTTPException(
-            status_code=413,
-            detail="A imagem passa de 5 MB.",
-        )
+        raise HTTPException(status_code=413, detail="A imagem passa de 5 MB.")
 
     caminho_antigo = carro.caminho_imagem
 
-    carro.caminho_imagem = salvar_imagem(
-        carro.id,
-        conteudo,
-        arquivo.content_type,
-    )
+    carro.caminho_imagem = salvar_imagem(carro.id, conteudo, arquivo.content_type)
 
     db.commit()
     db.refresh(carro)
@@ -288,3 +282,7 @@ def enviar_imagem(
     apagar_imagem(caminho_antigo)
 
     return carro
+
+
+app.include_router(auth_router)
+app.include_router(protegido)

@@ -20,8 +20,10 @@ client = genai.Client(api_key=API_KEY)
 MARGEM_PADRAO = Decimal("1500")
 
 CONTATOS = (
-    "IGOR – 11 99211-5002 | JACKSON – 11 98847-8891 | MIGUEL – 11 98563-1394"
+    "IGOR – 11 99211-5002\n"
+    "JACKSON – 11 98847-8891"
 )
+
 CTA = (
     "Entre em contato pelo WhatsApp para receber fotos, "
     "vídeos e material completo do veículo!"
@@ -120,7 +122,7 @@ def montar_anuncio(d: DadosVeiculo, preco_final: Decimal) -> str:
     ident = [d.modelo or ""]
     if d.ano:
         ident.append(d.ano)
-    ident.append(d.cambio.upper() if d.cambio else "CÂMBIO A CONFIRMAR")
+    ident.append(d.cambio.upper() if d.cambio else "")
     if d.combustivel:
         ident.append(d.combustivel.upper())
     linha_ident = " | ".join(p for p in ident if p)
@@ -147,7 +149,6 @@ def montar_anuncio(d: DadosVeiculo, preco_final: Decimal) -> str:
     bullets = [a.strip() for a in d.apontamentos if a.strip()][:6]
 
     partes = [
-        "*BENDITO CARRO*",
         "BENDITO CARRO – Repasse Abençoado!",
         f"*{linha_ident}*",
         linha_km,

@@ -8,4 +8,8 @@ export default defineConfig({
     apply: 'serve',
   },
   plugins: [react()],
+  server: {
+    // Abre o navegador direto na tela de login
+    open: '/login.html',
+  },
 })
